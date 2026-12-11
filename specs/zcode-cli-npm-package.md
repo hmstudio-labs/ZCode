@@ -6,8 +6,8 @@
 - `zcode` is `dist/zcode.cjs`, the same bundle produced by `pnpm --filter @zcode/cli... build` (`apps/zcode-cli/packages/cli/scripts/build.mjs`). This package does not compile the CLI a second way and does not change esbuild `external` entries.
 - Runtime dependencies are the official Agent tree. `stageTuiRuntime` and `copyRuntimeNodeModules` run against a temporary package root. Only that root's `agent/` directory is published, as `dist/`. `dist/zcode.cjs` and `dist/node_modules` are siblings, matching `agent/zcode.cjs` and `agent/node_modules`.
 - The Agent runtime loaders stay on the upstream non-SEA imports (`import("@zcode/tui")` and `import("playwright-core")`). This package must not add a vendor path or another loader branch.
-- Published `dependencies` stay empty. `@zcode/tui` and `playwright-core` ship inside `dist/node_modules`. The server runtime copied to the temporary package root (`hono`, `ssh2`, `node-pty`, and the rest of `copyRuntimeNodeModules`) is not published. `patchNodePtyPrebuilds` stays on the server tree and is not applied to this package.
-- `@napi-rs/keyring` is external in the CLI bundle and is not part of the official Agent `node_modules` tree. This package does not invent a second copy or a loader hook for it.
+- `@zcode/tui` and `playwright-core` ship inside `dist/node_modules`. The server runtime copied to the temporary package root (`hono`, `ssh2`, `node-pty`, and the rest of `copyRuntimeNodeModules`) is not published. `patchNodePtyPrebuilds` stays on the server tree and is not applied to this package.
+- `@napi-rs/keyring` stays external in the CLI bundle. The official TUI collector copies the package because `@zcode/shared` depends on it, but it does not copy that package's `optionalDependencies`, so the platform `.node` files are absent and login reports `System credential storage is unavailable`. npm installs `@napi-rs/keyring` and those platform packages instead. Their versions come from the resolved `@napi-rs/keyring` package, and any copy under `dist/node_modules/@napi-rs` is removed so it cannot shadow the npm install. OpenTUI's optional native packages are already collected per target by `stageTuiRuntime`; this package does not publish extra platform packages of its own.
 - The npm package name is `@kyvro/zcode-cli`. The version is `apps/zcode-cli/package.json`, the same value embedded as `__CLI_VERSION__`. Neither can be overridden at publish time.
 
 ## Ownership
@@ -36,7 +36,7 @@ Node resolves external packages from `dist/zcode.cjs` by walking `dist/node_modu
 
 ## Acceptance
 
-1. `npm pack` of the staged directory lists `dist/zcode.cjs`, `dist/node_modules/@zcode/tui/dist/index.js`, and `dist/node_modules/playwright-core/package.json`. It does not list `dist/vendor` or a package-root `node_modules`.
-2. Installing that tarball outside the repository and running `dist/zcode.cjs` resolves `@zcode/tui` and `playwright-core` from `dist/node_modules`.
+1. `npm pack` of the staged directory lists `dist/zcode.cjs`, `dist/node_modules/@zcode/tui/dist/index.js`, and `dist/node_modules/playwright-core/package.json`. It does not list `dist/vendor`, `dist/node_modules/@napi-rs/keyring`, or a package-root `node_modules`.
+2. Installing that tarball outside the repository resolves `@zcode/tui` and `playwright-core` from `dist/node_modules`, and loads `@napi-rs/keyring` plus the current platform package from the npm install. A credential write followed by a read returns the same value.
 3. Official loader sources match `upstream/main` for `tui-runtime-loader.ts` and `sea-playwright-runtime.ts`.
 4. CLI boot (`zcode --version`) is checked on a real staged bundle when the workspace build is available. TUI interaction, headless execution, Playwright browser launch, and session resume need a built bundle and are not implied by the pack fixture.

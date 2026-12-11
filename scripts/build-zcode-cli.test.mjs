@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -12,10 +12,67 @@ import {
   defaultPackageName,
   parseBuildZcodeCliArgs,
   publishAgentDirectory,
+  readKeyringRuntimeDependencies,
   readmeSource,
 } from "./build-zcode-cli.mjs";
 
 const exec = promisify(execFile);
+
+// 从安装后的 dist/zcode.cjs 解析，和 CLI 的 Node 查找顺序一致。
+// 服务名不用 ZCode 的真实凭据服务，测完删除条目。
+const credentialProbe = `
+import { createRequire } from "node:module";
+import { randomBytes } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+
+const bundle = process.env.ZCODE_PROBE_BUNDLE;
+if (!bundle) throw new Error("ZCODE_PROBE_BUNDLE is required");
+const require = createRequire(bundle);
+const keyringEntry = realpathSync(require.resolve("@napi-rs/keyring"));
+let directory = dirname(keyringEntry);
+let manifest;
+for (;;) {
+  const candidate = resolve(directory, "package.json");
+  try {
+    const parsed = JSON.parse(readFileSync(candidate, "utf8"));
+    if (parsed.name === "@napi-rs/keyring") {
+      manifest = parsed;
+      break;
+    }
+  } catch {
+    // 继续向上找包根。
+  }
+  const parent = dirname(directory);
+  if (parent === directory) throw new Error("Unable to locate @napi-rs/keyring package root");
+  directory = parent;
+}
+const loadedPlatforms = [];
+for (const name of Object.keys(manifest.optionalDependencies ?? {})) {
+  try {
+    loadedPlatforms.push(realpathSync(require.resolve(name)));
+  } catch {
+    // 其他平台的 optional 包不会装到当前系统。
+  }
+}
+if (loadedPlatforms.length === 0) {
+  throw new Error("No @napi-rs/keyring platform package resolved from the installed bundle");
+}
+const { AsyncEntry } = require("@napi-rs/keyring");
+const account = "probe-" + randomBytes(8).toString("hex");
+const password = "probe-" + randomBytes(16).toString("hex");
+const entry = new AsyncEntry("zcode-cli-npm-pack-test", account);
+let created = false;
+let roundTrip = false;
+try {
+  await entry.setPassword(password);
+  created = true;
+  roundTrip = (await entry.getPassword()) === password;
+} finally {
+  if (created) await entry.deletePassword();
+}
+process.stdout.write(JSON.stringify({ roundTrip, keyringEntry, loadedPlatforms }));
+`;
 
 const writeBundle = async (agentDirectory) => {
   await mkdir(agentDirectory, { recursive: true });
@@ -63,20 +120,23 @@ import("@zcode/tui").then((mod) => {
   }
 };
 
-test("npm manifest stays public and has no install-time dependencies", () => {
+test("npm manifest installs keyring from the resolved package and keeps TUI vendored", () => {
+  const keyring = readKeyringRuntimeDependencies();
   const manifest = buildCliNpmManifest({
     name: "@scope/zcode-cli",
     version: "1.2.3",
     repository: "https://github.com/example/zcode",
+    keyring,
   });
 
   assert.equal(manifest.name, "@scope/zcode-cli");
   assert.equal(manifest.version, "1.2.3");
   assert.deepEqual(manifest.bin, { zcode: "./dist/zcode.cjs" });
   assert.deepEqual(manifest.files, ["dist"]);
-  assert.deepEqual(manifest.dependencies, {});
   assert.equal(manifest.private, undefined);
   assert.deepEqual(manifest.repository, { type: "git", url: "https://github.com/example/zcode" });
+  assert.deepEqual(manifest.dependencies, { "@napi-rs/keyring": keyring.version });
+  assert.deepEqual(manifest.optionalDependencies, keyring.optionalDependencies);
   assert.equal(readmeSource("@scope/zcode-cli").includes("dist/node_modules"), true);
   assert.equal(readmeSource("@scope/zcode-cli").includes("dist/vendor"), false);
 });
@@ -118,6 +178,15 @@ test("npm pack keeps dist/node_modules and an outside install resolves those pac
   const installRoot = join(parent, "install");
   try {
     await writeBundle(agentDirectory);
+    await mkdir(join(agentDirectory, "node_modules", "@napi-rs", "keyring"), { recursive: true });
+    await writeFile(join(agentDirectory, "node_modules", "@napi-rs", "keyring", "package.json"), "{}");
+    await mkdir(join(agentDirectory, "node_modules", "@napi-rs", "keyring-darwin-arm64"), { recursive: true });
+    await writeFile(
+      join(agentDirectory, "node_modules", "@napi-rs", "keyring-darwin-arm64", "package.json"),
+      "{}",
+    );
+    await mkdir(join(agentDirectory, "node_modules", "@napi-rs", "not-keyring"), { recursive: true });
+    await writeFile(join(agentDirectory, "node_modules", "@napi-rs", "not-keyring", "package.json"), "{}");
     await publishAgentDirectory({
       agentDirectory,
       name: "@scope/zcode-cli",
@@ -133,6 +202,8 @@ test("npm pack keeps dist/node_modules and an outside install resolves those pac
     assert.equal(paths.has("dist/zcode.cjs"), true);
     assert.equal(paths.has("dist/node_modules/@zcode/tui/dist/index.js"), true);
     assert.equal(paths.has("dist/node_modules/playwright-core/package.json"), true);
+    assert.equal([...paths].some((file) => file.startsWith("dist/node_modules/@napi-rs/keyring")), false);
+    assert.equal(paths.has("dist/node_modules/@napi-rs/not-keyring/package.json"), true);
     assert.equal([...paths].some((file) => file === "node_modules/hono/package.json" || file.startsWith("dist/vendor/")), false);
 
     await exec("npm", ["pack", "--pack-destination", parent], { cwd: outRoot });
@@ -151,8 +222,22 @@ test("npm pack keeps dist/node_modules and an outside install resolves those pac
       join(installRoot, "node_modules", "@scope", "zcode-cli", "dist", "node_modules", "playwright-core", "package.json"),
     );
     assert.equal(playwrightPath, expectedPlaywright);
-    const manifest = JSON.parse(await readFile(join(outRoot, "package.json"), "utf8"));
-    assert.deepEqual(manifest.dependencies, {});
+    const { stdout: credential } = await exec(process.execPath, ["--input-type=module", "-e", credentialProbe], {
+      cwd: installRoot,
+      timeout: 30_000,
+      env: { ...process.env, NODE_PATH: "", ZCODE_PROBE_BUNDLE: installedBundle },
+    });
+    const credentialResult = JSON.parse(credential);
+    assert.equal(credentialResult.roundTrip, true);
+    const installReal = await realpath(installRoot);
+    const keyringReal = await realpath(credentialResult.keyringEntry);
+    assert.equal(keyringReal.startsWith(`${installReal}/`), true);
+    assert.equal(keyringReal.includes(`${join("dist", "node_modules", "@napi-rs")}`), false);
+    assert.equal(credentialResult.loadedPlatforms.length > 0, true);
+    for (const platform of credentialResult.loadedPlatforms) {
+      const platformReal = await realpath(platform);
+      assert.equal(platformReal.startsWith(`${installReal}/`), true);
+    }
   } finally {
     await rm(parent, { force: true, recursive: true });
   }

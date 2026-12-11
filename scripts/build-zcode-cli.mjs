@@ -2,8 +2,10 @@
 // npm 发行包只发布官方 Agent 目录。zcode.cjs 与 node_modules 同级，非 SEA 的
 // import("@zcode/tui") / import("playwright-core") 不用改加载器。
 // 服务端依赖由 copyRuntimeNodeModules 写到临时包根，不进入 npm 包。
+import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -86,7 +88,29 @@ export const parseBuildZcodeCliArgs = (argv) => {
   return options;
 };
 
-export const buildCliNpmManifest = ({ name, version, repository }) => ({
+const keyringPackageName = "@napi-rs/keyring";
+
+// 版本和平台包列表来自当前解析到的 @napi-rs/keyring，不在脚本里写死。
+// 官方 TUI 收集不会带上它的 optionalDependencies，所以交给 npm 安装。
+export const readKeyringRuntimeDependencies = () => {
+  const cliPackageJson = resolve(root, "apps/zcode-cli/packages/cli/package.json");
+  const cliManifest = JSON.parse(readFileSync(cliPackageJson, "utf8"));
+  const declared = cliManifest.dependencies?.[keyringPackageName];
+  const packageJsonPath = createRequire(cliPackageJson).resolve(`${keyringPackageName}/package.json`);
+  const manifest = JSON.parse(readFileSync(packageJsonPath, "utf8"));
+  const optionalDependencies = manifest.optionalDependencies ?? {};
+  if (typeof manifest.version !== "string" || Object.keys(optionalDependencies).length === 0) {
+    throw new Error(`${keyringPackageName} is missing a version or platform packages.`);
+  }
+  if (declared !== manifest.version) {
+    throw new Error(
+      `${keyringPackageName} resolved ${manifest.version}, but @zcode/cli depends on ${declared}.`,
+    );
+  }
+  return { version: manifest.version, optionalDependencies: { ...optionalDependencies } };
+};
+
+export const buildCliNpmManifest = ({ name, version, repository, keyring }) => ({
   name,
   version,
   description: "zcode CLI as a self-contained npm package. Runtime dependencies sit beside dist/zcode.cjs.",
@@ -96,15 +120,16 @@ export const buildCliNpmManifest = ({ name, version, repository }) => ({
   files: ["dist"],
   engines: { node: bundleTargetEngines },
   publishConfig: { access: "public" },
-  dependencies: {},
+  dependencies: { [keyringPackageName]: keyring.version },
+  optionalDependencies: keyring.optionalDependencies,
 });
 
 export const readmeSource = (name) => `# ${name}
 
 Self-contained npm distribution of the zcode CLI. The official Agent bundle is
 \`dist/zcode.cjs\`. Its TUI runtime and Playwright driver are in
-\`dist/node_modules\`, next to that file, so Node resolves them without a
-private registry or a postinstall step.
+\`dist/node_modules\`, next to that file. \`@napi-rs/keyring\` and its platform
+packages are installed by npm so the OS credential store can load.
 
 ## Install
 
@@ -122,6 +147,16 @@ zcode --help
 Requires Node.js ${bundleTargetEngines}.
 `;
 
+export const removeStagedKeyringCopies = async (agentDirectory) => {
+  const scope = resolve(agentDirectory, "node_modules", "@napi-rs");
+  const entries = await readdir(scope).catch(() => []);
+  await Promise.all(
+    entries
+      .filter((entry) => entry === "keyring" || entry.startsWith("keyring-"))
+      .map((entry) => rm(resolve(scope, entry), { force: true, recursive: true })),
+  );
+};
+
 export const assertAgentRuntime = async (agentDirectory) => {
   const missing = [];
   for (const entry of agentRuntimeEntries()) {
@@ -137,14 +172,17 @@ export const assertAgentRuntime = async (agentDirectory) => {
 };
 
 export const publishAgentDirectory = async ({ agentDirectory, outRoot, name, version, repository }) => {
+  // 官方收集进来的 Keyring 没有平台二进制，留在 dist/node_modules 会挡住 npm 安装的完整副本。
+  await removeStagedKeyringCopies(agentDirectory);
   await assertAgentRuntime(agentDirectory);
+  const keyring = readKeyringRuntimeDependencies();
   await rm(outRoot, { force: true, recursive: true });
   await mkdir(outRoot, { recursive: true });
   await cp(agentDirectory, resolve(outRoot, "dist"), { recursive: true });
   await chmod(resolve(outRoot, "dist", "zcode.cjs"), 0o755);
   await writeFile(
     resolve(outRoot, "package.json"),
-    `${JSON.stringify(buildCliNpmManifest({ name, version, repository }), null, 2)}\n`,
+    `${JSON.stringify(buildCliNpmManifest({ name, version, repository, keyring }), null, 2)}\n`,
   );
   await writeFile(resolve(outRoot, "README.md"), readmeSource(name));
   await cp(resolve(root, "LICENSE"), resolve(outRoot, "LICENSE"));
