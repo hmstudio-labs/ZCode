@@ -1,0 +1,93 @@
+# 手动触发的 zcode CLI npm 发布管线：
+# 构建 workspace → 按官方 Agent 目录组装 npm 包 → smoke 验证 → npm pack
+# → dry_run=false 时发布到 www.npmjs.com，否则仅上传 artifact 供审查。
+#
+# 首次使用前的一次性配置：
+# 1. npmjs.com 上创建 @kyvro scope。包名固定为 @kyvro/zcode-cli。
+# 2. 仓库 Settings → Secrets and variables → Actions 添加 NPM_TOKEN
+#    （granular token，只授予 @kyvro/zcode-cli 的 publish 权限）。
+name: publish-cli-npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只打包并上传 artifact，不发布"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# npm 同名版本重复发布会直接报错；串行化避免并发 run 互相踩踏。
+concurrency:
+  group: publish-cli-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # 读取根 package.json 的 packageManager（pnpm@10.33.2）。
+      - uses: pnpm/action-setup@v4
+
+      # engines 取 apps/zcode-cli/package.json（24.14.0），与 bundle target 对齐。
+      # registry-url 让后续 npm publish 沿用原来的 NODE_AUTH_TOKEN 方式。
+      # token 必须在 setup-node 之前就存在，否则它会导出占位符 XXXXX-XXXXX-XXXXX-XXXXX，
+      # pnpm install 会带着假 token 访问 registry 并 401。
+      - uses: actions/setup-node@v4
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        with:
+          node-version-file: apps/zcode-cli/package.json
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build npm CLI package
+        run: |
+          # 编译、stageTuiRuntime、copyRuntimeNodeModules 都在这个脚本里。
+          # 包名固定 @kyvro/zcode-cli，版本取 apps/zcode-cli/package.json。
+          # 产物是 dist/zcode-cli/dist/zcode.cjs，依赖在同级 dist/node_modules。
+          node scripts/build-zcode-cli.mjs --out dist/zcode-cli
+
+      - name: Smoke test staged bundle
+        run: |
+          # --version 走 bundle 启动。依赖从 dist/node_modules 解析，不靠仓库 node_modules。
+          # npm 包版本与 bundle 内嵌版本都来自 apps/zcode-cli/package.json。
+          expected="$(node -p "require('./apps/zcode-cli/package.json').version")"
+          actual="$(node dist/zcode-cli/dist/zcode.cjs --version)"
+          echo "smoke: zcode --version -> '$actual' (expected '$expected')"
+          if [ "$actual" != "$expected" ]; then
+            echo "Bundle boot failed or version mismatch" >&2
+            exit 1
+          fi
+
+      - name: Pack npm tarball
+        run: |
+          npm pack --dry-run ./dist/zcode-cli
+          npm pack --pack-destination dist/zcode-cli ./dist/zcode-cli
+          ls -lh dist/zcode-cli/*.tgz
+
+      - name: Publish to npmjs.com
+        if: ${{ inputs.dry_run == false }}
+        # 路径必须带 ./ 前缀：npm 会把 dist/zcode-cli/xxx.tgz 误解析成 github owner/repo
+        # 简写并用 git ls-remote 拉取，runner 无 SSH key 导致 Permission denied。
+        run: npm publish ./dist/zcode-cli/*.tgz
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Upload package artifact
+        # dry-run 审查入口：下载 artifact 解开 tgz，核对 npm pack 清单后再真实发布。
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zcode-cli-npm-package
+          path: dist/zcode-cli
+          if-no-files-found: error
